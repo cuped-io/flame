@@ -6,6 +6,7 @@ import type {
 } from './types';
 import type { ApiClient } from './api';
 import { EventQueue, type EventQueueConfig } from './queue';
+import { eventId } from './event-id';
 
 /**
  * Configuration for the tracking manager
@@ -23,7 +24,7 @@ export interface TrackingManagerConfig {
   dsn?: string;
   /** Enable offline storage (default: true when batching enabled) */
   enableOfflineStorage?: boolean;
-  /** Maximum number of offline events (default: 100) */
+  /** Maximum number of offline events (default: 500) */
   maxOfflineEvents?: number;
   /** TTL for offline events in milliseconds (default: 24 hours) */
   offlineTtlMs?: number;
@@ -172,11 +173,14 @@ export class TrackingManager {
       });
     }
 
+    const now = Date.now();
     const event: CreateEventRequest = {
+      id: eventId(now),
       user_id: this.userId,
       event_type: eventType,
       metadata: enrichedMetadata,
       experiment_assignments: experimentAssignments.length > 0 ? experimentAssignments : undefined,
+      occurred_at: new Date(now).toISOString(),
     };
 
     if (this.queue) {
@@ -227,11 +231,13 @@ export class TrackingManager {
     extras: { context?: Record<string, unknown>; identity?: IdentityMetadata; path?: string } = {},
     onSent?: () => void
   ): boolean {
+    const now = Date.now();
     const event: CreateEventRequest = {
+      id: eventId(now),
       user_id: this.userId,
       event_type: ASSIGNMENT_EVENT_TYPE,
       metadata: { experiment_id: experimentId, variant_id: variantId, ...extras },
-      occurred_at: new Date().toISOString(),
+      occurred_at: new Date(now).toISOString(),
     };
     // ember refuses the whole envelope over one malformed record, taking the
     // pageview with it, so a record it would refuse is dropped here instead.

@@ -16,6 +16,31 @@ import type {
 export type EventDelivery = 'sent' | 'retry' | 'refused';
 
 /**
+ * ember's answer to {@link ApiClient.sendEvents}. `retryAfterMs` is how long
+ * ember's `Retry-After` asks flame to wait before sending again (flame#69),
+ * when the answer had one flame could read.
+ */
+export interface EventSendResult {
+  delivery: EventDelivery;
+  retryAfterMs?: number;
+}
+
+/**
+ * A `Retry-After` value in milliseconds: delay-seconds or an HTTP date
+ * (RFC 9110 §10.2.3). A date already past is 0. Anything else is ignored.
+ *
+ * A browser shows the header to a page on another origin only when ember
+ * lists it in `Access-Control-Expose-Headers`.
+ */
+function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  if (/^\d+$/.test(value.trim())) return Number(value.trim()) * 1000;
+  // An HTTP date names its day; without letters, Date.parse reads "-5" as a year.
+  const date = /[a-z]/i.test(value) ? Date.parse(value) : NaN;
+  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
+}
+
+/**
  * Every `code` ember puts in an SDK route's refusal (ember#364), and whether
  * sending the same request again can help. Mirrors
  * `contracts/sdk-refusals.contract.json`.
@@ -208,7 +233,7 @@ export class ApiClient {
    * the beacon. A keepalive fetch outlives the page like a beacon does,
    * but it also sees the response.
    */
-  async sendEvents(events: CreateEventRequest[]): Promise<EventDelivery> {
+  async sendEvents(events: CreateEventRequest[]): Promise<EventSendResult> {
     const payload: CreateEventBatchRequest = { events };
     const url = `${this.apiUrl}${this.buildPath('/events')}`;
     this.log('fetch events', url, { count: events.length });
@@ -228,24 +253,27 @@ export class ApiClient {
         });
       } catch (error) {
         this.log('Events not delivered, will retry:', error);
-        return 'retry';
+        return { delivery: 'retry' };
       }
 
       // Including the one refusal with no status: ember answers 204 to a
       // workspace that is archived, and drops the batch (spark#68).
       if (response.ok) {
-        return 'sent';
+        return { delivery: 'sent' };
       }
       const body = await response.text().catch(() => '');
       if (isRetryable(response.status, body)) {
         this.log(`Events not delivered (${response.status}), will retry`);
-        return 'retry';
+        const wait = parseRetryAfter(response.headers.get('Retry-After'));
+        return wait === undefined
+          ? { delivery: 'retry' }
+          : { delivery: 'retry', retryAfterMs: wait };
       }
       if (this.debug) {
         const noun = events.length === 1 ? 'event' : 'events';
         this.log(`ember refused ${events.length} ${noun} (${response.status}), dropping:`, body);
       }
-      return 'refused';
+      return { delivery: 'refused' };
     } finally {
       limit.clear();
     }

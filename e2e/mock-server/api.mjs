@@ -132,7 +132,11 @@ const server = createServer(async (req, res) => {
         });
         return;
       }
-      recordedEvents.push(...events);
+      // As ember does (ember#446): a resend of an event it holds, by id, is
+      // stored once. flame resends what it sent by beacon (flame#69).
+      recordedEvents.push(
+        ...events.filter((e) => !e?.id || !recordedEvents.some((r) => r.id === e.id))
+      );
     } catch {
       // ignore malformed bodies — the SDK always sends the envelope
     }

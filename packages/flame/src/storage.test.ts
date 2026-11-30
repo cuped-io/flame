@@ -42,8 +42,8 @@ describe('OfflineStorage', () => {
   });
 
   describe('defaults', () => {
-    it('should have default max events of 100', () => {
-      expect(DEFAULT_MAX_OFFLINE_EVENTS).toBe(100);
+    it('should have default max events of 500', () => {
+      expect(DEFAULT_MAX_OFFLINE_EVENTS).toBe(500);
     });
 
     it('should have default TTL of 24 hours', () => {

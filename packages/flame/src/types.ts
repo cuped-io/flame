@@ -30,7 +30,7 @@ export interface FlameConfig {
   flushIntervalMs?: number;
   /** Enable offline storage for failed events (default: true when batching enabled) */
   enableOfflineStorage?: boolean;
-  /** Maximum number of events to store offline (default: 100) */
+  /** Maximum number of events to store offline (default: 500) */
   maxOfflineEvents?: number;
   /** Time-to-live in milliseconds for offline events (default: 86400000 = 24 hours) */
   offlineTtlMs?: number;
@@ -365,6 +365,11 @@ export interface ExperimentAssignment {
  * - Goals are matched server-side during ingestion
  */
 export interface CreateEventRequest {
+  /**
+   * A UUIDv7 minted when the event was made (flame#69). A resend carries the
+   * same one, so ember stores the event once (ember#446).
+   */
+  id?: string;
   /** User identifier */
   user_id: string;
   /** Type of event (pageview, add_to_cart, click, etc.) */
@@ -373,7 +378,10 @@ export interface CreateEventRequest {
   metadata?: Record<string, unknown>;
   /** Experiment assignments active at time of event */
   experiment_assignments?: ExperimentAssignment[];
-  /** When it happened. ember dates an event without one at receipt. */
+  /**
+   * When it happened. ember dates an event without one at receipt. flame
+   * always sends it, and a resend carries the same one (ember#446).
+   */
   occurred_at?: string;
 }
 

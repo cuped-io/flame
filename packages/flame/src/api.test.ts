@@ -23,6 +23,7 @@ describe('ApiClient', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   describe('constructor', () => {
@@ -259,7 +260,7 @@ describe('ApiClient', () => {
       fetchMock.mockResolvedValueOnce({ ok: true, status: 204, text: () => Promise.resolve('') });
       const client = new ApiClient('pk_live_abc123', 'https://api.cuped.io');
 
-      await expect(client.sendEvents(events)).resolves.toBe('sent');
+      await expect(client.sendEvents(events)).resolves.toEqual({ delivery: 'sent' });
 
       expect(fetchMock).toHaveBeenCalledWith('https://api.cuped.io/pk_live_abc123/events', {
         method: 'POST',
@@ -271,17 +272,56 @@ describe('ApiClient', () => {
     });
 
     it.each([500, 503, 408, 429])('reports a %i as worth retrying', async (status) => {
-      fetchMock.mockResolvedValueOnce({ ok: false, status, text: () => Promise.resolve('') });
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status,
+        headers: new Headers(),
+        text: () => Promise.resolve(''),
+      });
       const client = new ApiClient('pk_live_abc123', 'https://api.cuped.io');
 
-      await expect(client.sendEvents(events)).resolves.toBe('retry');
+      await expect(client.sendEvents(events)).resolves.toEqual({ delivery: 'retry' });
+    });
+
+    // flame#69: after an outage, browsers that wait as ember asks do not all come back at once.
+    it.each([
+      ['seconds', '120', 120_000],
+      ['an HTTP date', 'Sun, 29 Nov 2026 12:00:30 GMT', 30_000],
+      ['a date already past', 'Sun, 29 Nov 2026 11:59:00 GMT', 0],
+    ])('reports how long ember asks it to wait, given in %s', async (_, retryAfter, ms) => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-11-29T12:00:00Z'));
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        headers: new Headers({ 'Retry-After': retryAfter }),
+        text: () => Promise.resolve('{"code":"ingest_unavailable"}'),
+      });
+      const client = new ApiClient('pk_live_abc123', 'https://api.cuped.io');
+
+      await expect(client.sendEvents(events)).resolves.toEqual({
+        delivery: 'retry',
+        retryAfterMs: ms,
+      });
+    });
+
+    it.each(['', 'soon', '-5'])('ignores a Retry-After of %j', async (retryAfter) => {
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        headers: new Headers({ 'Retry-After': retryAfter }),
+        text: () => Promise.resolve(''),
+      });
+      const client = new ApiClient('pk_live_abc123', 'https://api.cuped.io');
+
+      await expect(client.sendEvents(events)).resolves.toEqual({ delivery: 'retry' });
     });
 
     it('reports a network error as worth retrying', async () => {
       fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
       const client = new ApiClient('pk_live_abc123', 'https://api.cuped.io');
 
-      await expect(client.sendEvents(events)).resolves.toBe('retry');
+      await expect(client.sendEvents(events)).resolves.toEqual({ delivery: 'retry' });
     });
 
     it('reports a request ember never answers as worth retrying, once the limit passes', async () => {
@@ -294,7 +334,7 @@ describe('ApiClient', () => {
       );
       const client = new ApiClient('pk_live_abc123', 'https://api.cuped.io', false, 20);
 
-      await expect(client.sendEvents(events)).resolves.toBe('retry');
+      await expect(client.sendEvents(events)).resolves.toEqual({ delivery: 'retry' });
     });
 
     it.each([
@@ -304,10 +344,15 @@ describe('ApiClient', () => {
       [403, '{"error":"origin_not_allowed","code":"origin_not_allowed"}'],
     ])('reports a %i as refused, and says why in debug mode', async (status, body) => {
       const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-      fetchMock.mockResolvedValueOnce({ ok: false, status, text: () => Promise.resolve(body) });
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status,
+        headers: new Headers(),
+        text: () => Promise.resolve(body),
+      });
       const client = new ApiClient('pk_live_abc123', 'https://api.cuped.io', true);
 
-      await expect(client.sendEvents(events)).resolves.toBe('refused');
+      await expect(client.sendEvents(events)).resolves.toEqual({ delivery: 'refused' });
 
       expect(consoleSpy).toHaveBeenCalledWith(
         '[Flame]',
@@ -332,11 +377,14 @@ describe('ApiClient', () => {
         fetchMock.mockResolvedValueOnce({
           ok: false,
           status,
+          headers: new Headers(),
           text: () => Promise.resolve(JSON.stringify({ error: 'any prose', code })),
         });
         const client = new ApiClient('pk_live_abc123', 'https://api.cuped.io');
 
-        await expect(client.sendEvents(events)).resolves.toBe(retry ? 'retry' : 'refused');
+        await expect(client.sendEvents(events)).resolves.toEqual({
+          delivery: retry ? 'retry' : 'refused',
+        });
       }
     );
 
@@ -348,7 +396,7 @@ describe('ApiClient', () => {
       });
       const client = new ApiClient('pk_live_abc123', 'https://api.cuped.io');
 
-      await expect(client.sendEvents(events)).resolves.toBe('refused');
+      await expect(client.sendEvents(events)).resolves.toEqual({ delivery: 'refused' });
     });
 
     it('says nothing about a refusal outside debug mode', async () => {
@@ -360,7 +408,7 @@ describe('ApiClient', () => {
       });
       const client = new ApiClient('pk_live_abc123', 'https://api.cuped.io');
 
-      await expect(client.sendEvents(events)).resolves.toBe('refused');
+      await expect(client.sendEvents(events)).resolves.toEqual({ delivery: 'refused' });
 
       expect(consoleSpy).not.toHaveBeenCalled();
     });

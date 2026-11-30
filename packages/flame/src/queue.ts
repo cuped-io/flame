@@ -18,14 +18,20 @@ export const DEFAULT_BATCH_SIZE = 50;
 export const DEFAULT_FLUSH_INTERVAL_MS = 5000;
 
 /**
- * Maximum retry delay in milliseconds (30 seconds)
+ * Widest retry window in milliseconds (30 seconds)
  */
 const MAX_RETRY_DELAY_MS = 30000;
 
 /**
- * Base retry delay in milliseconds (1 second)
+ * First retry window in milliseconds (1 second)
  */
 const BASE_RETRY_DELAY_MS = 1000;
+
+/**
+ * Longest `Retry-After` flame waits out in milliseconds (1 hour). A longer
+ * one is cut to this: a timer past 2^31 ms would fire at once.
+ */
+const MAX_RETRY_AFTER_MS = 3_600_000;
 
 /**
  * Configuration for the event queue
@@ -41,7 +47,7 @@ export interface EventQueueConfig {
   dsn?: string;
   /** Enable offline storage (default: true) */
   enableOfflineStorage?: boolean;
-  /** Maximum number of offline events (default: 100) */
+  /** Maximum number of offline events (default: 500) */
   maxOfflineEvents?: number;
   /** TTL for offline events in milliseconds (default: 24 hours) */
   offlineTtlMs?: number;
@@ -59,12 +65,17 @@ export interface EventQueueConfig {
  * Offline resilience:
  * - A batch that may succeed later (network error, 5xx, 408, 429, or a
  *   beacon the browser will not queue) is persisted to localStorage and
- *   retried by fetch with exponential backoff, on coming back online, and
- *   on the next page load, until its TTL expires
+ *   retried by fetch, on coming back online, and on the next page load,
+ *   until its TTL expires
+ * - A retry waits out ember's `Retry-After`, then a random share of a
+ *   window that doubles from 1 s to 30 s (full jitter). New events wait
+ *   with it (flame#69)
  * - A batch ember refuses (any other 4xx, e.g. 402 quota_exceeded or
  *   403 origin_not_allowed) is dropped; debug mode logs why
- * - A batch the browser queued as a beacon counts as sent, whatever
- *   ember answers
+ * - A batch sent by beacon is stored first, and kept until a fetch lands,
+ *   since a beacon never sees ember's answer (flame#69). Its sender is told
+ *   once the browser queues it. Each event's id lets ember drop the copy a
+ *   resend makes
  */
 export class EventQueue {
   private apiClient: ApiClient;
@@ -80,7 +91,12 @@ export class EventQueue {
   private offlineStorage: OfflineStorage | null = null;
   private retryAttempt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  // Until when ember's Retry-After asks flame not to send (Date.now() ms).
+  private retryNotBefore = 0;
   private drainingOfflineStorage = false;
+  // Ids of the stored events this page sent by beacon. The next page load
+  // sends them again; this one does not, as a tab switch hides the page too.
+  private beaconed = new Set<string>();
   // Bumped by stop(): an answer to a send from before it is ignored, so
   // consent withdrawal (flame#18) is not undone by a fetch still in flight.
   private run = 0;
@@ -143,7 +159,16 @@ export class EventQueue {
     // Register online handler for offline recovery
     if (this.onlineHandler === null && typeof window !== 'undefined') {
       this.onlineHandler = () => {
+        // Back online cuts a backoff short, but not ember's Retry-After.
+        if (Date.now() < this.retryNotBefore) {
+          this.log('Back online, waiting out Retry-After');
+          return;
+        }
         this.log('Back online, flushing offline storage');
+        if (this.retryTimer !== null) {
+          clearTimeout(this.retryTimer);
+          this.retryTimer = null;
+        }
         this.flushOfflineStorage();
       };
       window.addEventListener('online', this.onlineHandler);
@@ -204,34 +229,33 @@ export class EventQueue {
   /**
    * Flush all queued events with sendBeacon, for when the page may be leaving
    *
-   * A beacon outlives the page, but nothing sees ember's answer: a batch
-   * the browser queues counts as sent, even if ember refuses it or fails
-   * (flame#40). Only a batch the browser will not queue is kept for retry.
-   * Kept events are left for {@link send} or the next page load, where a
-   * failure can be seen.
+   * A beacon outlives the page, but nothing sees ember's answer (flame#40),
+   * so the events are kept first (flame#69). A batch the browser queues stays
+   * kept until a fetch from the next page load is seen to land, and ember
+   * stores an event the beacon delivered once, by its id. Its sender is told
+   * it was sent. A batch the browser will not queue is retried on this page.
    */
   flush(): void {
     if (this.queue.length === 0) {
       return;
     }
 
-    const events = [...this.queue]; // Copy, don't clear yet
+    const events = this.queue;
+    this.queue = [];
+    this.offlineStorage?.save(events);
 
     this.log('Flushing events', { count: events.length });
-    const success = this.apiClient.trackEventsBeacon(events);
-
-    if (success) {
-      this.queue = []; // Clear only on success
+    if (this.apiClient.trackEventsBeacon(events)) {
       this.log('Flush successful');
-      for (const event of events) this.onSent.get(event)?.();
+      for (const event of events) {
+        if (event.id) this.beaconed.add(event.id);
+        this.onSent.get(event)?.();
+      }
     } else {
-      // Persist for retry
-      this.log('Flush failed, persisting to offline storage');
-      this.offlineStorage?.save(events);
-      this.queue = []; // Clear in-memory queue after persisting
+      this.log('Flush failed, kept in offline storage');
       this.scheduleRetry();
     }
-    // A persisted event's sender is not told: it sends again next page load.
+    // A sender not told now is not told later: its event sends again next page load.
     for (const event of events) this.onSent.delete(event);
   }
 
@@ -241,6 +265,15 @@ export class EventQueue {
    * A keepalive fetch, so ember's answer is seen.
    */
   private async send(): Promise<void> {
+    // During a backoff, new events wait with the kept ones, so a Retry-After
+    // holds for them too (flame#69).
+    if (this.retryTimer !== null && this.offlineStorage) {
+      this.offlineStorage.save(this.queue);
+      for (const event of this.queue) this.onSent.delete(event);
+      this.queue = [];
+      return;
+    }
+
     if (this.queue.length === 0) {
       // Kept events wait out a backoff already under way.
       if (this.retryTimer === null) {
@@ -256,7 +289,7 @@ export class EventQueue {
 
     this.log('Sending events', { count: events.length });
     const run = this.run;
-    const delivery = await this.apiClient.sendEvents(events);
+    const { delivery, retryAfterMs } = await this.apiClient.sendEvents(events);
     if (run !== this.run) {
       return;
     }
@@ -265,22 +298,29 @@ export class EventQueue {
     } else if (delivery === 'retry') {
       // Kept for retry; its sender is not told (see flush()).
       this.offlineStorage?.save(events);
-      this.scheduleRetry();
+      this.scheduleRetry(retryAfterMs);
     }
   }
 
   /**
-   * Schedule a retry with exponential backoff
+   * Schedule a retry with exponential backoff and full jitter (flame#69)
+   *
+   * The retry waits out ember's `Retry-After`, if any, then a random share of
+   * a window that doubles with each attempt. Full jitter, so browsers that
+   * failed together after an outage do not all come back together.
    */
-  private scheduleRetry(): void {
+  private scheduleRetry(retryAfterMs = 0): void {
     if (this.retryTimer !== null) {
       return; // Already scheduled
     }
 
-    // Calculate delay with exponential backoff and jitter
-    const baseDelay = BASE_RETRY_DELAY_MS * Math.pow(2, this.retryAttempt);
-    const jitter = Math.random() * 1000;
-    const delay = Math.min(baseDelay + jitter, MAX_RETRY_DELAY_MS);
+    const retryWindow = Math.min(
+      BASE_RETRY_DELAY_MS * Math.pow(2, this.retryAttempt),
+      MAX_RETRY_DELAY_MS
+    );
+    const wait = Math.min(retryAfterMs, MAX_RETRY_AFTER_MS);
+    this.retryNotBefore = Date.now() + wait;
+    const delay = wait + Math.random() * retryWindow;
 
     this.retryAttempt++;
     this.log('Scheduling retry', { attempt: this.retryAttempt, delayMs: delay });
@@ -312,7 +352,7 @@ export class EventQueue {
       return;
     }
 
-    const stored = storage.peek(this.batchSize);
+    const stored = storage.peek(this.batchSize, this.beaconed);
     if (stored.length === 0) {
       this.retryAttempt = 0;
       return;
@@ -321,7 +361,9 @@ export class EventQueue {
     this.log('Flushing offline storage', { count: stored.length });
     this.drainingOfflineStorage = true;
     const run = this.run;
-    const delivery = await this.apiClient.sendEvents(stored.map((item) => item.event));
+    const { delivery, retryAfterMs } = await this.apiClient.sendEvents(
+      stored.map((item) => item.event)
+    );
     this.drainingOfflineStorage = false;
     if (run !== this.run) {
       return;
@@ -329,7 +371,7 @@ export class EventQueue {
 
     if (delivery === 'retry') {
       this.log('Offline storage flush failed, scheduling retry');
-      this.scheduleRetry();
+      this.scheduleRetry(retryAfterMs);
     } else {
       storage.remove(stored);
       this.retryAttempt = 0;

@@ -489,3 +489,43 @@ describe('recordAssignment drops a record ember would refuse', () => {
     expect(warn).toHaveBeenCalledOnce();
   });
 });
+
+// ember dedupes a resent event by its id (flame#69, ember#446), so the id and
+// the time travel with the event from the moment it is made.
+describe('every event carries an id and the time it happened', () => {
+  const made = new Date('2026-11-29T12:00:00.000Z');
+  // The UUIDv7 layout: 48 bits of Unix ms, then version 7, then the variant.
+  const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const msOf = (id: string) => parseInt(id.replace(/-/g, '').slice(0, 12), 16);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(made);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ['a tracked event', (m: TrackingManager) => m.track('pageview')],
+    ['an exposure', (m: TrackingManager) => m.recordAssignment('exp-1', 'var-1')],
+  ])('%s gets a UUIDv7 dated when it was made, and occurred_at', (_, make) => {
+    const trackEventsBeacon = vi.fn(() => true);
+    const manager = new TrackingManager({ trackEventsBeacon } as unknown as ApiClient, 'user-123', {
+      enableBatching: false,
+    });
+
+    make(manager);
+    make(manager);
+
+    const [[[first]], [[second]]] = trackEventsBeacon.mock.calls as unknown as [
+      [{ id: string; occurred_at: string }],
+    ][];
+    expect(first.id).toMatch(UUID_V7);
+    expect(msOf(first.id)).toBe(made.getTime());
+    expect(first.occurred_at).toBe('2026-11-29T12:00:00.000Z');
+    expect(second.id).toMatch(UUID_V7);
+    expect(second.id).not.toBe(first.id);
+  });
+});

@@ -2,8 +2,14 @@ import type { CreateEventRequest } from './types';
 
 /**
  * Default maximum number of events to store offline
+ *
+ * 500 since flame#69, up from 100. Every batch sent by beacon is now stored
+ * too, until a fetch is seen to land, so the store fills faster. At about
+ * 200-700 bytes an event, 500 is about 100-350 KB of the ~5 MB of
+ * localStorage the site's own code shares, and ten full batches of room
+ * before an outage starts to drop the oldest.
  */
-export const DEFAULT_MAX_OFFLINE_EVENTS = 100;
+export const DEFAULT_MAX_OFFLINE_EVENTS = 500;
 
 /**
  * Default TTL for offline events in milliseconds (24 hours)
@@ -104,9 +110,12 @@ export class OfflineStorage {
    *
    * For a send that may take a while: they stay stored until
    * {@link remove}, so a page that closes mid-send loses none of them.
+   * Events whose id is in `except` are passed over, though still stored.
    */
-  peek(limit: number): StoredEvent[] {
-    return this.loadStored().slice(0, limit);
+  peek(limit: number, except: ReadonlySet<string> = new Set()): StoredEvent[] {
+    return this.loadStored()
+      .filter((item) => !item.event.id || !except.has(item.event.id))
+      .slice(0, limit);
   }
 
   /**

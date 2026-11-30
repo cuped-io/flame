@@ -6,7 +6,7 @@ import type { CreateEventRequest } from './types';
 // Mock ApiClient
 const createMockApiClient = () => ({
   trackEventsBeacon: vi.fn().mockReturnValue(true),
-  sendEvents: vi.fn().mockResolvedValue('sent'),
+  sendEvents: vi.fn().mockResolvedValue({ delivery: 'sent' }),
 });
 
 // Helper to create a test event
@@ -152,7 +152,7 @@ describe('EventQueue', () => {
   describe('sending while the page is open', () => {
     it("tells an event's sender only once ember accepts the batch carrying it", async () => {
       const mockApi = createMockApiClient();
-      let answer!: (delivery: string) => void;
+      let answer!: (result: { delivery: string }) => void;
       mockApi.sendEvents.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
       const queue = new EventQueue(mockApi as never, { flushIntervalMs: 1000, batchSize: 100 });
       const onSent = vi.fn();
@@ -161,7 +161,7 @@ describe('EventQueue', () => {
       await vi.advanceTimersByTimeAsync(1000);
       expect(onSent).not.toHaveBeenCalled();
 
-      answer('sent');
+      answer({ delivery: 'sent' });
       await vi.advanceTimersByTimeAsync(0);
       expect(onSent).toHaveBeenCalledOnce();
 
@@ -172,7 +172,7 @@ describe('EventQueue', () => {
       'does not tell the sender when ember answers %s',
       async (delivery) => {
         const mockApi = createMockApiClient();
-        mockApi.sendEvents.mockResolvedValue(delivery);
+        mockApi.sendEvents.mockResolvedValue({ delivery });
         const queue = new EventQueue(mockApi as never, { flushIntervalMs: 1000, batchSize: 100 });
         const onSent = vi.fn();
 
@@ -437,7 +437,9 @@ describe('EventQueue offline behavior', () => {
   describe("ember's answer", () => {
     it('keeps a batch ember may take later, and retries it with a fetch', async () => {
       const mockApi = createMockApiClient();
-      mockApi.sendEvents.mockResolvedValueOnce('retry').mockResolvedValue('sent');
+      mockApi.sendEvents
+        .mockResolvedValueOnce({ delivery: 'retry' })
+        .mockResolvedValue({ delivery: 'sent' });
       const queue = new EventQueue(mockApi as never, {
         dsn: 'test-dsn',
         batchSize: 100,
@@ -459,7 +461,7 @@ describe('EventQueue offline behavior', () => {
 
     it('drops a batch ember refuses, since sending it again cannot help', async () => {
       const mockApi = createMockApiClient();
-      mockApi.sendEvents.mockResolvedValue('refused');
+      mockApi.sendEvents.mockResolvedValue({ delivery: 'refused' });
       const queue = new EventQueue(mockApi as never, {
         dsn: 'test-dsn',
         batchSize: 100,
@@ -479,10 +481,20 @@ describe('EventQueue offline behavior', () => {
 
   // A batch the browser would not take as a beacon is kept, then retried with a fetch.
   describe('retry with exponential backoff', () => {
+    // Full jitter (flame#69): each retry waits Math.random() of a window that
+    // doubles from 1 s up to 30 s. Most tests take nearly the whole window.
+    const random = (r: number) => vi.mocked(Math.random).mockReturnValue(r);
+    beforeEach(() => {
+      vi.spyOn(Math, 'random').mockReturnValue(0.9999);
+    });
+    afterEach(() => {
+      vi.mocked(Math.random).mockRestore();
+    });
+
     it('should schedule retry after flush failure', async () => {
       const mockApi = createMockApiClient();
       mockApi.trackEventsBeacon.mockReturnValue(false);
-      mockApi.sendEvents.mockResolvedValue('retry');
+      mockApi.sendEvents.mockResolvedValue({ delivery: 'retry' });
 
       const queue = new EventQueue(mockApi as never, {
         dsn: 'test-dsn',
@@ -493,51 +505,19 @@ describe('EventQueue offline behavior', () => {
       queue.flush();
       expect(mockApi.sendEvents).not.toHaveBeenCalled();
 
-      // Advance time to trigger retry (base delay is 1s + jitter)
-      await vi.advanceTimersByTimeAsync(2000);
+      await vi.advanceTimersByTimeAsync(1000);
 
-      // Should have attempted retry
       expect(mockApi.sendEvents).toHaveBeenCalledTimes(1);
       expect(mockApi.sendEvents).toHaveBeenCalledWith([createEvent('pageview')]);
 
       queue.stop();
     });
 
-    it('should use exponential backoff for retries', async () => {
+    it('waits a random share of a window that doubles with each retry', async () => {
+      random(0.5);
       const mockApi = createMockApiClient();
       mockApi.trackEventsBeacon.mockReturnValue(false);
-      mockApi.sendEvents.mockResolvedValue('retry');
-
-      // Use a long flush interval to avoid interference from timer-based flushes
-      const queue = new EventQueue(mockApi as never, {
-        dsn: 'test-dsn',
-        batchSize: 100,
-        flushIntervalMs: 60000, // 1 minute - won't trigger during test
-      });
-
-      queue.enqueue(createEvent('pageview'));
-      queue.flush(); // Initial flush (fails)
-
-      // First retry at ~1s (base delay + jitter up to 1s = up to 2s)
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(mockApi.sendEvents).toHaveBeenCalledTimes(1);
-
-      // Second retry at ~2s base + jitter (exponential: 2^1 * 1000 = 2000ms + up to 1s jitter)
-      await vi.advanceTimersByTimeAsync(3000);
-      expect(mockApi.sendEvents).toHaveBeenCalledTimes(2);
-
-      // Third retry at ~4s base + jitter (exponential: 2^2 * 1000 = 4000ms + up to 1s jitter)
-      await vi.advanceTimersByTimeAsync(6000);
-      expect(mockApi.sendEvents).toHaveBeenCalledTimes(3);
-
-      queue.stop();
-    });
-
-    it('should cap retry delay at 30 seconds', async () => {
-      const mockApi = createMockApiClient();
-      mockApi.trackEventsBeacon.mockReturnValue(false);
-      mockApi.sendEvents.mockResolvedValue('retry');
-
+      mockApi.sendEvents.mockResolvedValue({ delivery: 'retry' });
       const queue = new EventQueue(mockApi as never, {
         dsn: 'test-dsn',
         batchSize: 100,
@@ -546,22 +526,78 @@ describe('EventQueue offline behavior', () => {
 
       queue.enqueue(createEvent('pageview'));
       queue.flush();
-
-      // Trigger many retries
-      for (let i = 0; i < 10; i++) {
-        await vi.advanceTimersByTimeAsync(35000); // More than max delay
+      // Half of 1 s, then half of 2 s, then half of 4 s: at 0.5 s, 1.5 s and 3.5 s.
+      let elapsed = 0;
+      for (const [at, sends] of [
+        [499, 0],
+        [500, 1],
+        [1499, 1],
+        [1500, 2],
+        [3499, 2],
+        [3500, 3],
+      ]) {
+        await vi.advanceTimersByTimeAsync(at - elapsed);
+        elapsed = at;
+        expect(mockApi.sendEvents, `at ${at} ms`).toHaveBeenCalledTimes(sends);
       }
 
-      // All retries should have happened (not stuck waiting for longer delays)
-      expect(mockApi.sendEvents.mock.calls.length).toBeGreaterThan(5);
+      queue.stop();
+    });
+
+    it('stops widening the window at 30 seconds', async () => {
+      const mockApi = createMockApiClient();
+      mockApi.trackEventsBeacon.mockReturnValue(false);
+      mockApi.sendEvents.mockResolvedValue({ delivery: 'retry' });
+      const queue = new EventQueue(mockApi as never, {
+        dsn: 'test-dsn',
+        batchSize: 100,
+        flushIntervalMs: 600000,
+      });
+
+      queue.enqueue(createEvent('pageview'));
+      queue.flush();
+      // Windows of 1, 2, 4, 8 and 16 s, then 30 s each.
+      await vi.advanceTimersByTimeAsync(31000 + 3 * 30000);
+      expect(mockApi.sendEvents).toHaveBeenCalledTimes(8);
+
+      queue.stop();
+    });
+
+    it("never sends again before ember's Retry-After, and spreads browsers out after it", async () => {
+      random(0.5);
+      const mockApi = createMockApiClient();
+      mockApi.sendEvents
+        .mockResolvedValueOnce({ delivery: 'retry', retryAfterMs: 60000 })
+        .mockResolvedValue({ delivery: 'sent' });
+      const queue = new EventQueue(mockApi as never, {
+        dsn: 'test-dsn',
+        batchSize: 100,
+        flushIntervalMs: 1000,
+      });
+
+      queue.enqueue(createEvent('first'));
+      await vi.advanceTimersByTimeAsync(1000); // sent, and ember asks for a minute
+      queue.enqueue(createEvent('second')); // the flush interval fires during the wait
+
+      // 60 s, then half of the first 1 s window.
+      await vi.advanceTimersByTimeAsync(60499);
+      expect(mockApi.sendEvents).toHaveBeenCalledTimes(1);
+      expect(queue.getOfflineStorage()?.count()).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockApi.sendEvents).toHaveBeenCalledTimes(2);
+      expect(mockApi.sendEvents).toHaveBeenLastCalledWith([
+        createEvent('first'),
+        createEvent('second'),
+      ]);
+      expect(queue.getOfflineStorage()?.count()).toBe(0);
 
       queue.stop();
     });
 
     it('does not let the flush interval cut a backoff short', async () => {
-      vi.spyOn(Math, 'random').mockReturnValue(0); // no jitter
       const mockApi = createMockApiClient();
-      mockApi.sendEvents.mockResolvedValue('retry');
+      mockApi.sendEvents.mockResolvedValue({ delivery: 'retry' });
 
       const queue = new EventQueue(mockApi as never, {
         dsn: 'test-dsn',
@@ -570,18 +606,17 @@ describe('EventQueue offline behavior', () => {
       });
 
       queue.enqueue(createEvent('pageview'));
-      // Sent at 1s, then retried after 1s, 2s and 4s: at 2s, 4s and 8s.
+      // Sent at 1s, then retried after nearly 1s, 2s and 4s: by 2s, 4s and 8s.
       await vi.advanceTimersByTimeAsync(10000);
       expect(mockApi.sendEvents).toHaveBeenCalledTimes(4);
 
       queue.stop();
-      vi.mocked(Math.random).mockRestore();
     });
 
     it('keeps the first timestamp of an event it retries, so the TTL still expires it', async () => {
       const mockApi = createMockApiClient();
       mockApi.trackEventsBeacon.mockReturnValue(false);
-      mockApi.sendEvents.mockResolvedValue('retry');
+      mockApi.sendEvents.mockResolvedValue({ delivery: 'retry' });
 
       const queue = new EventQueue(mockApi as never, {
         dsn: 'test-dsn',
@@ -608,7 +643,7 @@ describe('EventQueue offline behavior', () => {
       'neither keeps %s nor sends again when the answer says retry',
       async (batch) => {
         const mockApi = createMockApiClient();
-        let answer!: (delivery: string) => void;
+        let answer!: (result: { delivery: string }) => void;
         mockApi.sendEvents.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
         if (batch === 'a kept batch') mockApi.trackEventsBeacon.mockReturnValueOnce(false);
         const queue = new EventQueue(mockApi as never, {
@@ -625,7 +660,7 @@ describe('EventQueue offline behavior', () => {
         queue.stop();
         queue.clear();
         queue.getOfflineStorage()?.clear();
-        answer('retry');
+        answer({ delivery: 'retry' });
         await vi.advanceTimersByTimeAsync(60000);
 
         expect(queue.getOfflineStorage()?.count()).toBe(0);
@@ -635,6 +670,54 @@ describe('EventQueue offline behavior', () => {
   });
 
   describe('page unload', () => {
+    // flame#69: a beacon never sees a 503, so its events are kept until a fetch is seen to land.
+    it('keeps the events it sends by beacon until the next page load sends them by fetch', async () => {
+      const mockApi = createMockApiClient();
+      mockApi.sendEvents.mockResolvedValueOnce({ delivery: 'retry' });
+      const page = new EventQueue(mockApi as never, {
+        dsn: 'test-dsn',
+        batchSize: 100,
+        flushIntervalMs: 600000,
+      });
+      page.enqueue(createEvent('checkout'));
+      page.flush(); // the browser queues the beacon
+      expect(mockApi.trackEventsBeacon).toHaveBeenCalledWith([createEvent('checkout')]);
+      expect(page.getOfflineStorage()?.count()).toBe(1);
+      page.stop();
+
+      const nextLoad = new EventQueue(mockApi as never, {
+        dsn: 'test-dsn',
+        batchSize: 100,
+        flushIntervalMs: 600000,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockApi.sendEvents).toHaveBeenLastCalledWith([createEvent('checkout')]);
+      expect(nextLoad.getOfflineStorage()?.count()).toBe(1); // ember answered 503: still kept
+
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(mockApi.sendEvents).toHaveBeenCalledTimes(2);
+      expect(nextLoad.getOfflineStorage()?.count()).toBe(0);
+      nextLoad.stop();
+    });
+
+    // A tab switch hides the page too: the page that sent the beacon does not send its events again.
+    it('waits for the next page load to send again what the browser queued as a beacon', async () => {
+      const mockApi = createMockApiClient();
+      const queue = new EventQueue(mockApi as never, {
+        dsn: 'test-dsn',
+        batchSize: 100,
+        flushIntervalMs: 1000,
+      });
+
+      queue.enqueue({ ...createEvent('checkout'), id: 'evt-1' });
+      queue.flush();
+      await vi.advanceTimersByTimeAsync(10000);
+
+      expect(mockApi.sendEvents).not.toHaveBeenCalled();
+      expect(queue.getOfflineStorage()?.count()).toBe(1);
+      queue.stop();
+    });
+
     it('leaves kept events for the next page load, where a failed send can be seen', () => {
       const mockApi = createMockApiClient();
       mockApi.trackEventsBeacon.mockReturnValueOnce(false);
@@ -678,6 +761,24 @@ describe('EventQueue offline behavior', () => {
       // Should have tried to flush
       expect(mockApi.sendEvents).toHaveBeenCalledWith([createEvent('pageview')]);
 
+      queue.stop();
+    });
+
+    it("still waits out ember's Retry-After", async () => {
+      const mockApi = createMockApiClient();
+      mockApi.sendEvents.mockResolvedValueOnce({ delivery: 'retry', retryAfterMs: 60000 });
+      const queue = new EventQueue(mockApi as never, {
+        dsn: 'test-dsn',
+        batchSize: 100,
+        flushIntervalMs: 1000,
+      });
+
+      queue.enqueue(createEvent('pageview'));
+      await vi.advanceTimersByTimeAsync(1000); // ember asks for a minute
+      onlineHandlers.forEach((h) => h());
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(mockApi.sendEvents).toHaveBeenCalledTimes(1);
       queue.stop();
     });
   });
@@ -785,7 +886,7 @@ describe('EventQueue offline behavior', () => {
     it('keeps events saved while a retry is in flight', async () => {
       const mockApi = createMockApiClient();
       mockApi.trackEventsBeacon.mockReturnValue(false);
-      let answer!: (delivery: string) => void;
+      let answer!: (result: { delivery: string }) => void;
       mockApi.sendEvents.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
 
       const queue = new EventQueue(mockApi as never, {
@@ -801,7 +902,7 @@ describe('EventQueue offline behavior', () => {
       queue.enqueue(createEvent('second'));
       queue.flush(); // the beacon fails again: 'second' is saved
 
-      answer('sent');
+      answer({ delivery: 'sent' });
       await vi.advanceTimersByTimeAsync(0);
       expect(queue.getOfflineStorage()?.load()).toEqual([createEvent('second')]);
 
@@ -812,7 +913,9 @@ describe('EventQueue offline behavior', () => {
       const mockApi = createMockApiClient();
       mockApi.trackEventsBeacon.mockReturnValue(false);
       // Fail once, then succeed
-      mockApi.sendEvents.mockResolvedValueOnce('retry').mockResolvedValue('sent');
+      mockApi.sendEvents
+        .mockResolvedValueOnce({ delivery: 'retry' })
+        .mockResolvedValue({ delivery: 'sent' });
 
       const queue = new EventQueue(mockApi as never, {
         dsn: 'test-dsn',
